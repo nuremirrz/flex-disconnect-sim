@@ -1,4 +1,5 @@
 import {
+  activeCameraPreset,
   applyStartCamera,
   createAirflowVisuals,
   createBreadcrumbs,
@@ -10,6 +11,7 @@ import {
   createInventory,
   createResultOverlay,
   createScene,
+  flyToCameraPresetByName,
   getInitialLang,
   getLang,
   initCameraMotion,
@@ -31,7 +33,10 @@ import {
   TASKS,
   createAirflowConfig,
   createClickTargets,
+  createFacts,
+  createIsSolved,
   createLeakFlow,
+  createProgress,
   createReading,
   createRegisters,
   createStateConfig,
@@ -86,7 +91,34 @@ const pinch = createPinch(ctx)
 // built after all three.
 // How much air each register passes; the device and the visible streams share it.
 const registers = createRegisters(flex, pinch)
-const states = createStateConfig(flex, pinch, inspect)
+// The checklist reads per-station measurement history, which needs the HUD to
+// exist first — and the HUD paints (and so asks for progress) the moment it is
+// built. So the recorder is filled in further down, and until it is, nothing has
+// been measured, which is exactly true.
+let readings: ReadingsApi | null = null
+// The four things the level tracks, in one place: the checklist reads them, the
+// flow asks them whether there is anything left to do, and the watcher at the
+// bottom of this file repaints when one of them changes.
+const facts = createFacts(flex, pinch, () => readings)
+const isSolved = createIsSolved(facts)
+// The device's own "a reading is waiting to be taken" flag, which the flow needs
+// so it does not end the level over the top of a reading the player is still
+// looking at. It arrives in a box for the same reason the recorder does: it
+// belongs to the HUD, and the HUD is built from the flow this makes. Until then
+// there is nothing on screen to read.
+let canTakeReading: (() => boolean) | null = null
+const states = createStateConfig({
+  flex,
+  pinch,
+  inspect,
+  registers,
+  isSolved,
+  canTakeReading: () => canTakeReading?.() ?? true,
+  measuredAt: (preset) => readings?.takenAt(preset) ?? false,
+  // What the camera strip does, offered as a button: the way back onto the
+  // guided path for a player who has wandered off it.
+  goToStation: (preset) => flyToCameraPresetByName(ctx, preset),
+})
 // 3D labels + active-object highlight, driven by the HUD's state changes.
 const hints = createHints(ctx, LABELS)
 // The HUD pushes every step it enters into the hints. Tapping that on the way
@@ -103,28 +135,41 @@ const trackedHints: HintsApi = {
 // Level-complete result card (shown on the final state; Restart reloads).
 const overlay = createResultOverlay()
 const reading = createReading(registers)
-// The checklist reads per-station measurement history, which needs the HUD to
-// exist first — and the HUD paints (and so asks for progress) the moment it is
-// built. So the recorder is filled in just below, and until it is, nothing has
-// been measured, which is exactly true.
-let readings: ReadingsApi | null = null
 const hud = createHud<GameState, TaskProgress>(ctx, {
   states,
   tasks: TASKS,
   reading,
   devicePose: createDevicePose(),
-  progress: (base) => ({
-    ...base,
-    flexConnected: flex.isConnected(),
-    pinchFreed: pinch.isFree(),
-    bothMeasured: readings !== null && readings.takenAt('bedroom1') && readings.takenAt('bedroom2'),
-    bedroom2Healthy: readings?.healthyAt('bedroom2') ?? false,
-  }),
+  progress: createProgress(facts),
   slug: 'flex-disconnect-sim',
   hints: trackedHints,
   overlay,
 })
+canTakeReading = hud.canTakeReading
 readings = createReadings(ctx, hud, reading, inNorm, () => states.data[step].measuring === true)
+// Repaint whenever anything the level owns changes under the HUD.
+//
+// The HUD repaints on its own events — the step changing, the reading changing,
+// a camera flight while a reading is in hand — and none of those covers what
+// this level puts on that panel. A reading is recorded on the frame after it is
+// taken and a prop only counts as repaired once its animation has run out, so a
+// row the player's last action just earned would sit unticked; and the device
+// now comes out by station rather than by step, so simply walking to a register
+// changes what the panel and the button should say. Both are answered here: what
+// the level knows, watched for change, repainted when it moves.
+let painted = ''
+ctx.onFrame(() => {
+  const now = [
+    activeCameraPreset(),
+    facts.bothMeasured(),
+    facts.flexConnected(),
+    facts.pinchFreed(),
+    facts.bedroom2Healthy(),
+  ].join()
+  if (now === painted) return
+  painted = now
+  hud.syncModel() // the HUD's own "repaint from current state"
+})
 // Visible airflow out of both registers, so the starved one reads as weak.
 createAirflowVisuals(ctx, createAirflowConfig(registers))
 // …and the air the loose branch is losing into the attic instead.
